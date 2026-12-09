@@ -337,6 +337,58 @@ def test_stale_running_job_is_requeued_on_startup() -> None:
     assert body["result"]["sources"] == 3
 
 
+def test_worker_heartbeats_long_running_job() -> None:
+    """A run longer than the heartbeat interval refreshes its liveness timestamp."""
+
+    class CountingStore(InMemoryJobStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.touches = 0
+
+        async def touch(self, task_id: str) -> bool:
+            self.touches += 1
+            return await super().touch(task_id)
+
+    class SlowishEngine(FakeEngine):
+        async def research(self, *args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(0.12)
+            return await super().research(*args, **kwargs)
+
+    jobs = CountingStore()
+    app = create_app(
+        engine=SlowishEngine(),
+        jobs=jobs,
+        allow_anonymous=True,
+        job_poll_seconds=0.01,
+        job_heartbeat_seconds=0.02,
+    )
+    with TestClient(app) as client:
+        accepted = client.post("/research", json={"query": "slowish"})
+        assert accepted.status_code == 202
+        _wait_status(client, accepted.json()["task_id"], {"done"})
+    assert jobs.touches >= 1
+
+
+def test_touch_and_recovery_use_the_heartbeat_window() -> None:
+    """A fresh heartbeat keeps a running job alive; an old one is recovered."""
+
+    async def scenario() -> None:
+        jobs = InMemoryJobStore()
+        record = JobRecord(task_id="q1", status=JobStatus.QUEUED, thread_id="q1", query="q", workflow="qa")
+        await jobs.create(record)
+        assert await jobs.touch("q1") is False
+        claimed = await jobs.claim_next()
+        assert claimed is not None
+        assert await jobs.touch("q1") is True
+        assert await jobs.recover_stale(stale_after_seconds=5, max_attempts=3) == 0
+        await asyncio.sleep(0.01)
+        assert await jobs.recover_stale(stale_after_seconds=0.001, max_attempts=3) == 1
+        recovered = await jobs.get("q1")
+        assert recovered is not None and recovered.status == JobStatus.QUEUED
+
+    asyncio.run(scenario())
+
+
 def test_worker_respects_max_concurrent_jobs() -> None:
     """The worker never runs more jobs at once than ``max_concurrent_jobs``."""
 

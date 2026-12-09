@@ -107,11 +107,38 @@ async def _safe_update(jobs: JobStore, task_id: str, **fields: Any) -> None:
         logger.exception("failed to update job %s", task_id)
 
 
+async def _safe_touch(jobs: JobStore, task_id: str) -> None:
+    """Refresh a job heartbeat, logging instead of crashing the worker.
+
+    Args:
+        jobs: Job store.
+        task_id: Job id.
+    """
+    try:
+        await jobs.touch(task_id)
+    except Exception:  # noqa: BLE001 - a store outage must not kill the worker
+        logger.exception("failed to refresh job %s heartbeat", task_id)
+
+
+async def _heartbeat_loop(jobs: JobStore, task_id: str, interval_seconds: float) -> None:
+    """Keep a running job's liveness timestamp fresh until cancelled.
+
+    Args:
+        jobs: Job store.
+        task_id: Job id.
+        interval_seconds: Seconds between heartbeats.
+    """
+    while True:
+        await asyncio.sleep(interval_seconds)
+        await _safe_touch(jobs, task_id)
+
+
 async def _execute_job(
     engine: Any,
     jobs: JobStore,
     record: JobRecord,
     timeout_seconds: float = 0,
+    heartbeat_seconds: float = 0,
 ) -> None:
     """Execute one claimed job and persist its terminal status.
 
@@ -120,10 +147,18 @@ async def _execute_job(
         jobs: Job store to update.
         record: The claimed job (already ``running``).
         timeout_seconds: Abort the run after this many seconds (<= 0 disables).
+        heartbeat_seconds: Refresh the job's liveness at this interval
+            (<= 0 disables the heartbeat).
 
     Raises:
         asyncio.CancelledError: On worker shutdown; the job is requeued first.
     """
+    heartbeat: asyncio.Task[None] | None = None
+    if heartbeat_seconds > 0:
+        heartbeat = asyncio.create_task(
+            _heartbeat_loop(jobs, record.task_id, heartbeat_seconds),
+            name=f"heartbeat-{record.task_id}",
+        )
     try:
         settings = RunSettings.model_validate(record.settings) if record.settings else None
         coro = engine.research(record.query, workflow=record.workflow, thread_id=record.thread_id, settings=settings)
@@ -144,6 +179,11 @@ async def _execute_job(
     except Exception as exc:  # noqa: BLE001 - surface the failure to the poll endpoint
         logger.exception("research job %s failed", record.task_id)
         await _safe_update(jobs, record.task_id, status=JobStatus.ERROR, error=f"{type(exc).__name__}: {exc}")
+    finally:
+        if heartbeat is not None:
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
 
 
 async def _worker_loop(
@@ -152,6 +192,7 @@ async def _worker_loop(
     *,
     max_concurrent: int,
     timeout_seconds: float,
+    heartbeat_seconds: float,
     poll_seconds: float,
     stale_seconds: float,
     max_attempts: int,
@@ -164,6 +205,7 @@ async def _worker_loop(
         jobs: Durable job store.
         max_concurrent: Maximum jobs executed at once.
         timeout_seconds: Per-job timeout (<= 0 disables).
+        heartbeat_seconds: Job heartbeat interval (<= 0 disables).
         poll_seconds: Idle poll interval.
         stale_seconds: Age after which a running claim is considered abandoned.
         max_attempts: Attempts after which a recovered job is failed.
@@ -195,7 +237,7 @@ async def _worker_loop(
                 if record is None:
                     break
                 task = asyncio.create_task(
-                    _execute_job(engine, jobs, record, timeout_seconds),
+                    _execute_job(engine, jobs, record, timeout_seconds, heartbeat_seconds),
                     name=f"job-{record.task_id}",
                 )
                 running.add(task)
@@ -218,6 +260,7 @@ def create_app(
     rate_limiter: Any | None = None,
     job_timeout_seconds: float = 0,
     job_stale_seconds: float = 960,
+    job_heartbeat_seconds: float = 30,
     job_poll_seconds: float = 0.5,
     job_max_attempts: int = 3,
     max_concurrent_jobs: int = 1,
@@ -239,6 +282,8 @@ def create_app(
         rate_limiter: Optional limiter override (e.g. ``PostgresRateLimiter``).
         job_timeout_seconds: Abort a run after this long (<= 0 disables).
         job_stale_seconds: Age after which a running claim is considered abandoned.
+        job_heartbeat_seconds: Refresh a running job's liveness at this interval
+            (<= 0 disables the heartbeat).
         job_poll_seconds: Worker idle poll interval.
         job_max_attempts: Attempts after which a recovered job is failed.
         max_concurrent_jobs: Maximum jobs executed at once.
@@ -279,7 +324,18 @@ def create_app(
             except Exception:  # noqa: BLE001 - the shared limiter fails open at request time
                 logger.exception("rate limiter schema setup failed")
         try:
-            recovered = await jobs.recover_stale(stale_after_seconds=job_stale_seconds, max_attempts=job_max_attempts)
+            # On startup we know any still-"running" claim belongs to a dead
+            # process (this app owns the only in-process worker). Use the
+            # heartbeat window instead of the long periodic stale window so a
+            # restart requeues the job in seconds, not 16 minutes. A job whose
+            # worker is still alive has a fresh heartbeat and is left alone.
+            startup_stale = job_stale_seconds
+            if job_heartbeat_seconds > 0:
+                startup_stale = min(job_stale_seconds, max(30.0, job_heartbeat_seconds))
+            recovered = await jobs.recover_stale(
+                stale_after_seconds=startup_stale,
+                max_attempts=job_max_attempts,
+            )
             if recovered:
                 logger.warning("recovered %d stale job(s) on startup", recovered)
         except Exception:  # noqa: BLE001 - readiness will surface a broken store
@@ -291,6 +347,7 @@ def create_app(
                 jobs,
                 max_concurrent=max(1, max_concurrent_jobs),
                 timeout_seconds=job_timeout_seconds,
+                heartbeat_seconds=job_heartbeat_seconds,
                 poll_seconds=max(_POLL_FLOOR_SECONDS, job_poll_seconds),
                 stale_seconds=job_stale_seconds,
                 max_attempts=job_max_attempts,

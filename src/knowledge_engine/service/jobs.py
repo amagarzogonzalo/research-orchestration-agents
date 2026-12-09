@@ -140,6 +140,23 @@ class JobStore(abc.ABC):
         ...
 
     @abc.abstractmethod
+    async def touch(self, task_id: str) -> bool:
+        """Refresh the liveness timestamp of a running job.
+
+        The worker calls this periodically while a run is in progress so that
+        :meth:`recover_stale` can distinguish a live long run from one whose
+        process died. Without it, a crash leaves the job looking "running" for
+        the full stale window (16 minutes in production).
+
+        Args:
+            task_id: Job id.
+
+        Returns:
+            bool: True when a running job was refreshed.
+        """
+        ...
+
+    @abc.abstractmethod
     async def requeue(self, task_id: str) -> bool:
         """Return a running job to the queue (graceful shutdown).
 
@@ -191,6 +208,7 @@ class InMemoryJobStore(JobStore):
 
     def __init__(self) -> None:
         self._jobs: dict[str, JobRecord] = {}
+        self._touched: dict[str, datetime] = {}
 
     async def create(self, record: JobRecord) -> None:
         """Store the job.
@@ -199,6 +217,7 @@ class InMemoryJobStore(JobStore):
             record: Initial job record.
         """
         self._jobs[record.task_id] = record
+        self._touched[record.task_id] = _utcnow()
 
     async def get(self, task_id: str) -> JobRecord | None:
         """Return the job, or None.
@@ -238,6 +257,7 @@ class InMemoryJobStore(JobStore):
         if error is not None:
             update["error"] = error
         self._jobs[task_id] = record.model_copy(update=update)
+        self._touched[task_id] = _utcnow()
 
     async def claim_next(self) -> JobRecord | None:
         """Claim the oldest queued job.
@@ -247,16 +267,33 @@ class InMemoryJobStore(JobStore):
         """
         for task_id, record in self._jobs.items():
             if record.status == JobStatus.QUEUED:
+                now = _utcnow()
                 claimed = record.model_copy(
                     update={
                         "status": JobStatus.RUNNING,
-                        "claimed_at": _utcnow(),
+                        "claimed_at": now,
                         "attempts": record.attempts + 1,
                     }
                 )
                 self._jobs[task_id] = claimed
+                self._touched[task_id] = now
                 return claimed
         return None
+
+    async def touch(self, task_id: str) -> bool:
+        """Refresh the liveness timestamp of a running job.
+
+        Args:
+            task_id: Job id.
+
+        Returns:
+            bool: True when a running job was refreshed.
+        """
+        record = self._jobs.get(task_id)
+        if record is None or record.status != JobStatus.RUNNING:
+            return False
+        self._touched[task_id] = _utcnow()
+        return True
 
     async def requeue(self, task_id: str) -> bool:
         """Return a running job to the queue.
@@ -271,6 +308,7 @@ class InMemoryJobStore(JobStore):
         if record is None or record.status != JobStatus.RUNNING:
             return False
         self._jobs[task_id] = record.model_copy(update={"status": JobStatus.QUEUED, "claimed_at": None})
+        self._touched[task_id] = _utcnow()
         return True
 
     async def recover_stale(self, *, stale_after_seconds: float, max_attempts: int) -> int:
@@ -288,8 +326,11 @@ class InMemoryJobStore(JobStore):
         for task_id, record in list(self._jobs.items()):
             if record.status != JobStatus.RUNNING:
                 continue
-            if record.claimed_at is not None and record.claimed_at >= cutoff:
-                continue
+            # A missing claim means the process died between insert and claim.
+            if record.claimed_at is not None:
+                last_seen = self._touched.get(task_id, record.claimed_at)
+                if last_seen >= cutoff:
+                    continue
             if record.attempts >= max_attempts:
                 self._jobs[task_id] = record.model_copy(
                     update={
@@ -300,6 +341,7 @@ class InMemoryJobStore(JobStore):
                 )
             else:
                 self._jobs[task_id] = record.model_copy(update={"status": JobStatus.QUEUED, "claimed_at": None})
+            self._touched[task_id] = _utcnow()
             recovered += 1
         return recovered
 
@@ -456,6 +498,26 @@ class PostgresJobStore(JobStore):
             return None
         return _row_to_record(row)
 
+    async def touch(self, task_id: str) -> bool:
+        """Refresh a running job's ``updated_at`` (worker heartbeat).
+
+        Args:
+            task_id: Job id.
+
+        Returns:
+            bool: True when a running job was refreshed.
+        """
+        import psycopg
+
+        async with await psycopg.AsyncConnection.connect(self._conn_string) as conn:
+            cursor = await conn.execute(
+                "UPDATE service_jobs SET updated_at = now() WHERE task_id = %s AND status = 'running'",
+                (task_id,),
+            )
+            touched = cursor.rowcount > 0
+            await conn.commit()
+        return touched
+
     async def requeue(self, task_id: str) -> bool:
         """Return a running job to the queue.
 
@@ -497,7 +559,7 @@ class PostgresJobStore(JobStore):
                 " claimed_at = NULL,"
                 " updated_at = now()"
                 " WHERE status = 'running'"
-                " AND (claimed_at IS NULL OR claimed_at < now() - (%s * interval '1 second'))",
+                " AND (claimed_at IS NULL OR updated_at < now() - (%s * interval '1 second'))",
                 (max_attempts, max_attempts, stale_after_seconds),
             )
             recovered = int(cursor.rowcount)

@@ -43,7 +43,9 @@ envVarGroups:
       - key: MAX_ACTIVE_JOBS_PER_CALLER
         value: "4"
       - key: JOB_STALE_SECONDS
-        value: "960"
+        value: "120"
+      - key: JOB_HEARTBEAT_SECONDS
+        value: "30"
       - key: JOB_MAX_ATTEMPTS
         value: "3"
       - key: JOB_POLL_MS
@@ -131,7 +133,9 @@ services:
       - key: MAX_ACTIVE_JOBS_PER_CALLER
         value: "4"
       - key: JOB_STALE_SECONDS
-        value: "960"
+        value: "120"
+      - key: JOB_HEARTBEAT_SECONDS
+        value: "30"
       - key: JOB_MAX_ATTEMPTS
         value: "3"
       - key: JOB_POLL_MS

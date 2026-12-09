@@ -107,7 +107,10 @@ async def test_stale_running_job_is_recovered_then_failed_at_max_attempts() -> N
     await store.create(_record("t1"))
     await store.claim_next()
     with psycopg.connect(_PG_DSN, autocommit=True) as conn:
-        conn.execute("UPDATE service_jobs SET claimed_at = now() - interval '2 hours' WHERE task_id = 't1'")
+        conn.execute(
+            "UPDATE service_jobs SET claimed_at = now() - interval '2 hours',"
+            " updated_at = now() - interval '2 hours' WHERE task_id = 't1'"
+        )
     assert await store.recover_stale(stale_after_seconds=60, max_attempts=3) == 1
     record = await store.get("t1")
     assert record is not None and record.status == JobStatus.QUEUED
@@ -115,11 +118,30 @@ async def test_stale_running_job_is_recovered_then_failed_at_max_attempts() -> N
     for _ in range(2):
         await store.claim_next()
         with psycopg.connect(_PG_DSN, autocommit=True) as conn:
-            conn.execute("UPDATE service_jobs SET claimed_at = now() - interval '2 hours' WHERE task_id = 't1'")
+            conn.execute(
+                "UPDATE service_jobs SET claimed_at = now() - interval '2 hours',"
+                " updated_at = now() - interval '2 hours' WHERE task_id = 't1'"
+            )
         await store.recover_stale(stale_after_seconds=60, max_attempts=3)
     record = await store.get("t1")
     assert record is not None and record.status == JobStatus.ERROR
     assert "max attempts" in (record.error or "")
+
+
+async def test_touch_keeps_a_running_job_out_of_stale_recovery() -> None:
+    """A worker heartbeat refreshes updated_at, so recovery leaves the job alone."""
+    import psycopg
+
+    store = await _store()
+    await store.create(_record("t1"))
+    await store.claim_next()
+    with psycopg.connect(_PG_DSN, autocommit=True) as conn:
+        conn.execute("UPDATE service_jobs SET updated_at = now() - interval '2 hours' WHERE task_id = 't1'")
+    assert await store.touch("t1") is True
+    assert await store.recover_stale(stale_after_seconds=60, max_attempts=3) == 0
+    record = await store.get("t1")
+    assert record is not None and record.status == JobStatus.RUNNING
+    assert await store.touch("unknown") is False
 
 
 async def test_counts_scope_by_caller() -> None:

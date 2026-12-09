@@ -220,7 +220,14 @@ def _build_app() -> FastAPI:
         PostgresRateLimiter(dsn, rate_per_minute) if dsn and rate_per_minute > 0 else RateLimiter(rate_per_minute)
     )
     timeout_seconds = _env_int("JOB_TIMEOUT_SECONDS", 900)
-    stale_default = timeout_seconds + 60 if timeout_seconds > 0 else 960
+    heartbeat_seconds = _env_int("JOB_HEARTBEAT_SECONDS", 30)
+    # A live worker refreshes updated_at every heartbeat, so a short stale
+    # window is safe and recovers a crashed worker's job in minutes instead of
+    # the old timeout+60s default.
+    if heartbeat_seconds > 0:
+        stale_default = max(120, heartbeat_seconds * 4)
+    else:
+        stale_default = timeout_seconds + 60 if timeout_seconds > 0 else 960
     return create_app(
         engine=engine,
         jobs=jobs,
@@ -230,6 +237,7 @@ def _build_app() -> FastAPI:
         rate_limiter=limiter,
         job_timeout_seconds=timeout_seconds,
         job_stale_seconds=_env_int("JOB_STALE_SECONDS", stale_default),
+        job_heartbeat_seconds=heartbeat_seconds,
         job_poll_seconds=float(_env_int("JOB_POLL_MS", 500)) / 1000.0,
         job_max_attempts=_env_int("JOB_MAX_ATTEMPTS", 3),
         max_concurrent_jobs=_env_int("MAX_CONCURRENT_JOBS", 1),

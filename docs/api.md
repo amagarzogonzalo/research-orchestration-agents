@@ -221,8 +221,11 @@ intentional backpressure, not failures.
 - Rate limit: `RATE_LIMIT_PER_MINUTE` per hashed caller (default 30).
 - Queue: `MAX_QUEUED_JOBS` (16), `MAX_ACTIVE_JOBS_PER_CALLER` (4),
   `MAX_CONCURRENT_JOBS` (1), `JOB_TIMEOUT_SECONDS` (900), `JOB_MAX_ATTEMPTS` (3).
-- Jobs are persisted in Postgres when `JOBS_KIND=postgres`; queued/stale jobs are
-  recovered after a restart. With `JOBS_KIND=memory`, jobs are process-local.
+- Jobs are persisted in Postgres when `JOBS_KIND=postgres`; running jobs send a
+  heartbeat every `JOB_HEARTBEAT_SECONDS` (30) and a claim whose heartbeat is
+  older than `JOB_STALE_SECONDS` (120) is requeued. Startup recovery uses the
+  heartbeat window, so a crashed worker's job resumes in about two minutes.
+  With `JOBS_KIND=memory`, jobs are process-local.
 - Storage buckets are private; artifacts are served by the API, not public URLs.
 - `ENABLE_DOCS=false` in production. Publish `docs/openapi.json` instead:
   `make openapi` regenerates the committed snapshot; `make openapi-check`
